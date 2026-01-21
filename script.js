@@ -1,44 +1,128 @@
 document.addEventListener('DOMContentLoaded', () => {
     const fileInput = document.getElementById('fileInput');
+    const fileListDiv = document.getElementById('fileList');
     const output = document.getElementById('output');
+
+    // Store loaded files
+    const loadedFiles = new Map(); // filename -> { records, content }
 
     fileInput.addEventListener('change', handleFileSelect);
 
     function handleFileSelect(event) {
-        const file = event.target.files[0];
+        const files = Array.from(event.target.files);
 
-        if (!file) {
+        if (files.length === 0) {
             return;
         }
 
-        output.innerHTML = `<p>Loading file: <strong>${file.name}</strong></p>`;
+        output.innerHTML = `<p>Loading ${files.length} file(s)...</p>`;
 
-        const reader = new FileReader();
+        let loadedCount = 0;
+        const errors = [];
 
-        reader.onload = (e) => {
-            try {
-                const content = e.target.result;
-                processRoamsysData(file, content);
-            } catch (error) {
-                output.innerHTML = `<p style="color: red;">Error reading file: ${error.message}</p>`;
-            }
-        };
+        files.forEach(file => {
+            const reader = new FileReader();
 
-        reader.onerror = () => {
-            output.innerHTML = '<p style="color: red;">Error reading file</p>';
-        };
+            reader.onload = (e) => {
+                try {
+                    const content = e.target.result;
+                    const records = parseCSV(content);
+                    loadedFiles.set(file.name, { records, file });
+                    loadedCount++;
 
-        reader.readAsText(file);
+                    updateFileList();
+
+                    if (loadedCount === files.length) {
+                        if (errors.length > 0) {
+                            output.innerHTML = `<p style="color: orange;">Loaded ${loadedCount - errors.length} file(s). Errors: ${errors.join(', ')}</p>`;
+                        }
+                        processAllFiles();
+                    }
+                } catch (error) {
+                    errors.push(`${file.name}: ${error.message}`);
+                    loadedCount++;
+                    if (loadedCount === files.length) {
+                        output.innerHTML = `<p style="color: red;">Errors loading files: ${errors.join(', ')}</p>`;
+                    }
+                }
+            };
+
+            reader.onerror = () => {
+                errors.push(`${file.name}: Read error`);
+                loadedCount++;
+            };
+
+            reader.readAsText(file);
+        });
     }
 
-    function processRoamsysData(file, content) {
+    function updateFileList() {
+        if (loadedFiles.size === 0) {
+            fileListDiv.innerHTML = '';
+            return;
+        }
+
+        let html = '<div class="loaded-files">';
+        html += `<strong>Loaded Files (${loadedFiles.size}):</strong> `;
+        const fileNames = Array.from(loadedFiles.keys());
+        html += fileNames.map(name => {
+            const recordCount = loadedFiles.get(name).records.length;
+            return `<span class="file-tag">${escapeHTML(name)} (${recordCount} records) <button class="remove-file" data-file="${escapeHTML(name)}">&times;</button></span>`;
+        }).join(' ');
+        html += ' <button id="clearAllFiles" class="clear-all-btn">Clear All</button>';
+        html += '</div>';
+
+        fileListDiv.innerHTML = html;
+
+        // Add event listeners for remove buttons
+        document.querySelectorAll('.remove-file').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                const fileName = e.target.dataset.file;
+                loadedFiles.delete(fileName);
+                updateFileList();
+                if (loadedFiles.size > 0) {
+                    processAllFiles();
+                } else {
+                    output.innerHTML = '';
+                }
+            });
+        });
+
+        document.getElementById('clearAllFiles')?.addEventListener('click', () => {
+            loadedFiles.clear();
+            updateFileList();
+            output.innerHTML = '';
+            fileInput.value = '';
+        });
+    }
+
+    function processAllFiles() {
+        if (loadedFiles.size === 0) {
+            output.innerHTML = '';
+            return;
+        }
+
         try {
-            const records = parseCSV(content);
-            const prefixData = collectPrefixesByOperator(records);
-            const summarizedData = summarizeAllPrefixes(prefixData);
-            displayResults(file, records.length, summarizedData);
+            // Collect all prefix data from all files with source tracking
+            const allPrefixData = [];
+            let totalRecords = 0;
+
+            for (const [fileName, { records }] of loadedFiles) {
+                totalRecords += records.length;
+                const prefixData = collectPrefixesByOperator(records, fileName);
+
+                for (const [key, ranges] of prefixData) {
+                    allPrefixData.push({ key, ranges, sourceFile: fileName });
+                }
+            }
+
+            // Merge and analyze data
+            const { mergedData, inconsistencies, directConflicts, overlapConflicts } = mergeAndAnalyze(allPrefixData);
+
+            // Display results
+            displayResults(totalRecords, mergedData, inconsistencies, directConflicts, overlapConflicts);
         } catch (error) {
-            output.innerHTML = `<p style="color: red;">Error processing file: ${error.message}</p>`;
+            output.innerHTML = `<p style="color: red;">Error processing files: ${error.message}</p>`;
             console.error(error);
         }
     }
@@ -90,8 +174,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return result;
     }
 
-    function collectPrefixesByOperator(records) {
-        // Map: "Country|Operator" -> array of {cc, ndc, snStart, snStop, nodeType, nodeId, vendor}
+    function collectPrefixesByOperator(records, sourceFile) {
+        // Map: "Country|Operator" -> array of {cc, ndc, snStart, snStop, nodeType, nodeId, vendor, sourceFile}
         const data = new Map();
 
         for (const record of records) {
@@ -112,21 +196,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 data.set(key, []);
             }
 
-            data.get(key).push({ cc, ndc, snStart, snStop, nodeType, nodeId, vendor });
+            data.get(key).push({ cc, ndc, snStart, snStop, nodeType, nodeId, vendor, sourceFile });
         }
 
         return data;
     }
 
-    function summarizeAllPrefixes(data) {
-        const results = [];
+    function mergeAndAnalyze(allPrefixData) {
+        // First, generate all prefixes with their metadata and source
+        const allPrefixes = []; // {prefix, country, operator, nodeType, nodeId, vendor, sourceFile}
 
-        for (const [key, ranges] of data) {
+        for (const { key, ranges, sourceFile } of allPrefixData) {
             const [country, operator] = key.split('|');
 
-            // Group by CC+NDC base to find opportunities to summarize
+            // Group by CC+NDC base
             const byBase = new Map();
-
             for (const range of ranges) {
                 const base = range.cc + range.ndc;
                 if (!byBase.has(base)) {
@@ -135,109 +219,273 @@ document.addEventListener('DOMContentLoaded', () => {
                 byBase.get(base).push(range);
             }
 
-            const prefixItems = [];
-
             for (const [base, baseRanges] of byBase) {
-                const basePrefixes = generatePrefixesForBase(base, baseRanges);
-                prefixItems.push(...basePrefixes);
-            }
-
-            // Minimize prefixes but keep metadata
-            const minimizedPrefixes = minimizePrefixesWithMetadata(prefixItems);
-
-            // Sort by prefix
-            minimizedPrefixes.sort((a, b) => a.prefix.localeCompare(b.prefix));
-
-            results.push({
-                country,
-                operator,
-                prefixItems: minimizedPrefixes
-            });
-        }
-
-        // Sort by country, then operator
-        results.sort((a, b) => {
-            if (a.country !== b.country) return a.country.localeCompare(b.country);
-            return a.operator.localeCompare(b.operator);
-        });
-
-        return results;
-    }
-
-    function findConflicts(summarizedData) {
-        // Build a map of prefix -> list of {country, operator}
-        const prefixOwners = new Map();
-
-        for (const item of summarizedData) {
-            for (const prefixItem of item.prefixItems) {
-                if (!prefixOwners.has(prefixItem.prefix)) {
-                    prefixOwners.set(prefixItem.prefix, []);
+                const prefixItems = generatePrefixesForBase(base, baseRanges);
+                for (const item of prefixItems) {
+                    allPrefixes.push({
+                        prefix: item.prefix,
+                        country,
+                        operator,
+                        nodeType: item.nodeType || '',
+                        nodeId: item.nodeId || '',
+                        vendor: item.vendor || '',
+                        sourceFile: item.sourceFile || sourceFile
+                    });
                 }
-                prefixOwners.get(prefixItem.prefix).push({
-                    country: item.country,
-                    operator: item.operator
+            }
+        }
+
+        // Group by prefix to find overlaps and inconsistencies
+        const byPrefix = new Map();
+        for (const item of allPrefixes) {
+            if (!byPrefix.has(item.prefix)) {
+                byPrefix.set(item.prefix, []);
+            }
+            byPrefix.get(item.prefix).push(item);
+        }
+
+        // Find inconsistencies: same prefix allocated to different operators across DIFFERENT files
+        const inconsistencies = new Map();
+        for (const [prefix, items] of byPrefix) {
+            // Group by operator
+            const byOp = new Map();
+            for (const item of items) {
+                const opKey = `${item.country}|${item.operator}`;
+                if (!byOp.has(opKey)) {
+                    byOp.set(opKey, []);
+                }
+                byOp.get(opKey).push(item);
+            }
+
+            // If multiple operators claim the same prefix, check if they come from different files
+            if (byOp.size > 1) {
+                const allocations = Array.from(byOp.entries()).map(([opKey, opItems]) => {
+                    const [country, operator] = opKey.split('|');
+                    return {
+                        country,
+                        operator,
+                        sourceFiles: [...new Set(opItems.map(i => i.sourceFile))]
+                    };
                 });
+
+                // Only flag as cross-file inconsistency if different operators come from different files
+                const allSourceFiles = new Set();
+                for (const alloc of allocations) {
+                    for (const file of alloc.sourceFiles) {
+                        allSourceFiles.add(file);
+                    }
+                }
+
+                // It's a cross-file inconsistency only if there are multiple source files involved
+                if (allSourceFiles.size > 1) {
+                    inconsistencies.set(prefix, {
+                        prefix,
+                        allocations
+                    });
+                }
             }
         }
 
-        // Find direct conflicts (same exact prefix)
+        // Find direct conflicts (same prefix, multiple operators) - BEFORE merging
         const directConflicts = new Map();
-        for (const [prefix, owners] of prefixOwners) {
-            if (owners.length > 1) {
-                directConflicts.set(prefix, owners);
+        for (const [prefix, items] of byPrefix) {
+            const uniqueOperators = new Map();
+            for (const item of items) {
+                const opKey = `${item.country}|${item.operator}`;
+                if (!uniqueOperators.has(opKey)) {
+                    uniqueOperators.set(opKey, { country: item.country, operator: item.operator });
+                }
+            }
+            if (uniqueOperators.size > 1) {
+                directConflicts.set(prefix, Array.from(uniqueOperators.values()));
             }
         }
 
-        // Find overlap conflicts (one prefix is a subset of another from different operator)
+        // Find overlap conflicts (one prefix is a subset of another) - BEFORE merging
+        // Now includes overlaps even within the same operator
         const overlapConflicts = new Map();
-        const allPrefixes = Array.from(prefixOwners.keys()).sort((a, b) => a.length - b.length);
+        const allPrefixKeys = Array.from(byPrefix.keys()).sort((a, b) => a.length - b.length);
 
-        for (let i = 0; i < allPrefixes.length; i++) {
-            const shorter = allPrefixes[i];
-            const shorterOwners = prefixOwners.get(shorter);
+        // Build a map of prefix -> unique operators
+        const prefixOperators = new Map();
+        for (const [prefix, items] of byPrefix) {
+            const ops = new Map();
+            for (const item of items) {
+                const opKey = `${item.country}|${item.operator}`;
+                if (!ops.has(opKey)) {
+                    ops.set(opKey, { country: item.country, operator: item.operator });
+                }
+            }
+            prefixOperators.set(prefix, Array.from(ops.values()));
+        }
 
-            for (let j = i + 1; j < allPrefixes.length; j++) {
-                const longer = allPrefixes[j];
+        for (let i = 0; i < allPrefixKeys.length; i++) {
+            const shorter = allPrefixKeys[i];
+            const shorterOwners = prefixOperators.get(shorter);
+
+            for (let j = i + 1; j < allPrefixKeys.length; j++) {
+                const longer = allPrefixKeys[j];
                 if (longer.startsWith(shorter)) {
-                    const longerOwners = prefixOwners.get(longer);
+                    const longerOwners = prefixOperators.get(longer);
 
-                    // Check if they belong to different operators
-                    for (const sOwner of shorterOwners) {
-                        for (const lOwner of longerOwners) {
-                            if (sOwner.country !== lOwner.country || sOwner.operator !== lOwner.operator) {
-                                const key = `${shorter}|${longer}`;
-                                if (!overlapConflicts.has(key)) {
-                                    overlapConflicts.set(key, {
-                                        shorter,
-                                        longer,
-                                        shorterOwners: [],
-                                        longerOwners: []
-                                    });
-                                }
-                                const conflict = overlapConflicts.get(key);
-                                if (!conflict.shorterOwners.some(o => o.country === sOwner.country && o.operator === sOwner.operator)) {
-                                    conflict.shorterOwners.push(sOwner);
-                                }
-                                if (!conflict.longerOwners.some(o => o.country === lOwner.country && o.operator === lOwner.operator)) {
-                                    conflict.longerOwners.push(lOwner);
-                                }
-                            }
-                        }
+                    // Report all overlaps, regardless of whether same or different operator
+                    const key = `${shorter}|${longer}`;
+                    if (!overlapConflicts.has(key)) {
+                        overlapConflicts.set(key, {
+                            shorter,
+                            longer,
+                            shorterOwners: [...shorterOwners],
+                            longerOwners: [...longerOwners]
+                        });
                     }
                 }
             }
         }
 
-        return { directConflicts, overlapConflicts, prefixOwners };
+        // Now merge: when a shorter prefix overlaps with longer ones from different operators,
+        // we need to "punch holes" in the shorter prefix to exclude the longer ones
+
+        // First, get the best item for each prefix
+        const prefixBestItem = new Map();
+        for (const [prefix, items] of byPrefix) {
+            const best = items.reduce((a, b) => {
+                const aScore = (a.nodeType ? 1 : 0) + (a.nodeId ? 1 : 0) + (a.vendor ? 1 : 0);
+                const bScore = (b.nodeType ? 1 : 0) + (b.nodeId ? 1 : 0) + (b.vendor ? 1 : 0);
+                return bScore > aScore ? b : a;
+            });
+            prefixBestItem.set(prefix, best);
+        }
+
+        // Sort prefixes by length (longest first) so we process specific ones first
+        const sortedPrefixes = Array.from(byPrefix.keys()).sort((a, b) => b.length - a.length);
+
+        // Track which prefixes are "claimed" by longer, more specific prefixes
+        const finalPrefixes = new Map(); // prefix -> item
+
+        for (const prefix of sortedPrefixes) {
+            const item = prefixBestItem.get(prefix);
+
+            // Find all longer prefixes that start with this prefix (from ANY operator, including same)
+            const longerPrefixesToExclude = [];
+            for (const existingPrefix of finalPrefixes.keys()) {
+                if (existingPrefix.startsWith(prefix) && existingPrefix !== prefix) {
+                    longerPrefixesToExclude.push(existingPrefix);
+                }
+            }
+
+            if (longerPrefixesToExclude.length === 0) {
+                // No overlaps, just add this prefix
+                finalPrefixes.set(prefix, item);
+            } else {
+                // Need to generate complement prefixes (exclude the longer ones)
+                const complementPrefixes = generateComplementPrefixes(prefix, longerPrefixesToExclude);
+                for (const compPrefix of complementPrefixes) {
+                    finalPrefixes.set(compPrefix, {
+                        ...item,
+                        prefix: compPrefix
+                    });
+                }
+            }
+        }
+
+        // Build final merged data grouped by country/operator
+        const byOperator = new Map();
+        for (const [prefix, item] of finalPrefixes) {
+            const key = `${item.country}|${item.operator}`;
+            if (!byOperator.has(key)) {
+                byOperator.set(key, { country: item.country, operator: item.operator, prefixItems: [] });
+            }
+            byOperator.get(key).prefixItems.push({
+                prefix,
+                nodeType: item.nodeType,
+                nodeId: item.nodeId,
+                vendor: item.vendor,
+                sourceFile: item.sourceFile
+            });
+        }
+
+        const mergedData = Array.from(byOperator.values());
+        mergedData.sort((a, b) => {
+            if (a.country !== b.country) return a.country.localeCompare(b.country);
+            return a.operator.localeCompare(b.operator);
+        });
+
+        for (const item of mergedData) {
+            item.prefixItems.sort((a, b) => a.prefix.localeCompare(b.prefix));
+        }
+
+        return { mergedData, inconsistencies, directConflicts, overlapConflicts };
+    }
+
+    // Generate prefixes that cover 'basePrefix' but exclude all prefixes in 'excludePrefixes'
+    // Example: basePrefix='44778501', excludePrefixes=['447785011211', '447785011212']
+    // Should return prefixes covering 44778501* except 447785011211 and 447785011212
+    function generateComplementPrefixes(basePrefix, excludePrefixes) {
+        // Get the suffixes to exclude (part after basePrefix)
+        const exclusionSuffixes = excludePrefixes
+            .filter(p => p.startsWith(basePrefix) && p.length > basePrefix.length)
+            .map(p => p.substring(basePrefix.length));
+
+        if (exclusionSuffixes.length === 0) {
+            return [basePrefix];
+        }
+
+        const result = [];
+        subtractPrefixes('', exclusionSuffixes, result);
+
+        // Prepend basePrefix to all results
+        return result.map(suffix => basePrefix + suffix);
+    }
+
+    // Generate all single-digit prefixes that cover everything EXCEPT the exclusions
+    // currentPrefix: the prefix we've built so far (relative to base)
+    // exclusions: suffixes that should be excluded (relative to base)
+    function subtractPrefixes(currentPrefix, exclusions, result) {
+        // Filter to exclusions that start with currentPrefix
+        const relevant = exclusions.filter(e => e.startsWith(currentPrefix));
+
+        if (relevant.length === 0) {
+            // No exclusions affect this prefix, include it
+            result.push(currentPrefix);
+            return;
+        }
+
+        // Check if currentPrefix itself is in exclusions
+        if (relevant.includes(currentPrefix)) {
+            // This exact prefix is excluded, don't include it
+            return;
+        }
+
+        // We need to go deeper - for each digit 0-9, check if it's fully/partially excluded
+        for (let d = 0; d <= 9; d++) {
+            const digit = d.toString();
+            const nextPrefix = currentPrefix + digit;
+
+            // Find exclusions that affect this digit
+            const digitExclusions = relevant.filter(e =>
+                e.length > currentPrefix.length && e[currentPrefix.length] === digit
+            );
+
+            if (digitExclusions.length === 0) {
+                // This digit is not excluded at all, include it fully
+                result.push(nextPrefix);
+            } else if (digitExclusions.includes(nextPrefix)) {
+                // This exact digit prefix is excluded, skip entirely
+                continue;
+            } else {
+                // Partial exclusion - need to recurse deeper
+                subtractPrefixes(nextPrefix, exclusions, result);
+            }
+        }
     }
 
     function generatePrefixesForBase(base, ranges) {
-        // Returns array of {prefix, nodeType, nodeId, vendor}
+        // Returns array of {prefix, nodeType, nodeId, vendor, sourceFile}
         const prefixes = [];
 
         for (const range of ranges) {
-            const { snStart, snStop, nodeType, nodeId, vendor } = range;
-            const metadata = { nodeType, nodeId, vendor };
+            const { snStart, snStop, nodeType, nodeId, vendor, sourceFile } = range;
+            const metadata = { nodeType, nodeId, vendor, sourceFile };
 
             // No SN range - just the base prefix
             if (!snStart && !snStop) {
@@ -297,6 +545,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const len = start.length;
+
         if (len === 0) {
             result.push(prefix);
             return;
@@ -338,61 +587,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function minimizePrefixesWithMetadata(prefixItems) {
-        // Group by prefix to handle duplicates - keep all metadata
-        const byPrefix = new Map();
-        for (const item of prefixItems) {
-            if (!byPrefix.has(item.prefix)) {
-                byPrefix.set(item.prefix, []);
-            }
-            byPrefix.get(item.prefix).push(item);
-        }
-
-        // Sort prefixes by length (shortest first), then alphabetically
-        const sortedPrefixes = Array.from(byPrefix.keys()).sort((a, b) => {
-            if (a.length !== b.length) return a.length - b.length;
-            return a.localeCompare(b);
-        });
-
-        // Remove prefixes that are subsumed by shorter ones
-        const keptPrefixes = [];
-        for (const prefix of sortedPrefixes) {
-            let isSubsumed = false;
-            for (const existing of keptPrefixes) {
-                if (prefix.startsWith(existing)) {
-                    isSubsumed = true;
-                    break;
-                }
-            }
-            if (!isSubsumed) {
-                keptPrefixes.push(prefix);
-            }
-        }
-
-        // Build result with metadata from kept prefixes
-        const result = [];
-        for (const prefix of keptPrefixes) {
-            const items = byPrefix.get(prefix);
-            // If multiple items have the same prefix, pick the first one with the most metadata
-            const best = items.reduce((a, b) => {
-                const aScore = (a.nodeType ? 1 : 0) + (a.nodeId ? 1 : 0) + (a.vendor ? 1 : 0);
-                const bScore = (b.nodeType ? 1 : 0) + (b.nodeId ? 1 : 0) + (b.vendor ? 1 : 0);
-                return bScore > aScore ? b : a;
-            });
-            result.push(best);
-        }
-
-        return result;
-    }
-
-    function displayResults(file, recordCount, summarizedData) {
-        const { directConflicts, overlapConflicts } = findConflicts(summarizedData);
+    function displayResults(recordCount, summarizedData, inconsistencies, directConflicts, overlapConflicts) {
 
         let totalPrefixes = summarizedData.reduce((sum, d) => sum + d.prefixItems.length, 0);
 
         // Stats bar
         let html = '<div class="stats-bar">';
-        html += `<div class="stat-item">File: <span class="stat-value">${escapeHTML(file.name)}</span></div>`;
+        html += `<div class="stat-item">Files: <span class="stat-value">${loadedFiles.size}</span></div>`;
         html += '<div class="stat-divider"></div>';
         html += `<div class="stat-item">Records: <span class="stat-value">${recordCount.toLocaleString()}</span></div>`;
         html += '<div class="stat-divider"></div>';
@@ -401,9 +602,13 @@ document.addEventListener('DOMContentLoaded', () => {
         html += `<div class="stat-item">Prefixes: <span class="stat-value">${totalPrefixes.toLocaleString()}</span></div>`;
 
         // Conflict badges
-        if (directConflicts.size > 0 || overlapConflicts.size > 0) {
+        const hasConflicts = directConflicts.size > 0 || overlapConflicts.size > 0 || inconsistencies.size > 0;
+        if (hasConflicts) {
             html += '<div class="stat-divider"></div>';
             html += '<div class="conflict-badges">';
+            if (inconsistencies.size > 0) {
+                html += `<span class="conflict-badge conflict-badge-inconsistent" id="scrollToInconsistencies">${inconsistencies.size} Inconsistencies</span>`;
+            }
             if (directConflicts.size > 0) {
                 html += `<span class="conflict-badge conflict-badge-direct" id="scrollToDirectConflicts">${directConflicts.size} Duplicates</span>`;
             }
@@ -425,11 +630,45 @@ document.addEventListener('DOMContentLoaded', () => {
         html += '<div class="filter-row">';
         html += '<input type="text" id="filterCountry" placeholder="Filter by Country...">';
         html += '<input type="text" id="filterOperator" placeholder="Filter by Operator...">';
-        html += '<input type="text" id="filterPrefix" placeholder="Filter by Prefix (e.g. 441onal...)">';
+        html += '<input type="text" id="filterPrefix" placeholder="Filter by Prefix...">';
+        html += '<input type="text" id="filterSource" placeholder="Filter by Source File...">';
         html += '<button id="clearFilters">Clear</button>';
         html += '</div>';
         html += '<span id="filteredCount" class="filtered-count"></span>';
         html += '</div>';
+
+        // Display inconsistencies section (same prefix, different operators across files)
+        if (inconsistencies.size > 0) {
+            html += '<div class="conflicts-section">';
+            html += '<h4 class="collapsible-header" id="toggleInconsistencies">';
+            html += '<span class="toggle-icon">&#9654;</span> ';
+            html += `Cross-File Inconsistencies (${inconsistencies.size} - same prefix allocated to different operators in different files)`;
+            html += '</h4>';
+            html += '<div class="collapsible-content" id="inconsistenciesContent" style="display: none;">';
+            html += '<table class="conflicts-table">';
+            html += '<thead><tr><th>Prefix</th><th>Operator</th><th>Country</th><th>Source File(s)</th></tr></thead>';
+            html += '<tbody>';
+
+            for (const [prefix, data] of inconsistencies) {
+                const rowCount = data.allocations.length;
+                let first = true;
+                for (const alloc of data.allocations) {
+                    html += `<tr class="conflict-row-inconsistent">`;
+                    if (first) {
+                        html += `<td rowspan="${rowCount}"><code>${escapeHTML(prefix)}</code></td>`;
+                        first = false;
+                    }
+                    html += `<td>${escapeHTML(alloc.operator)}</td>`;
+                    html += `<td>${escapeHTML(alloc.country)}</td>`;
+                    html += `<td>${alloc.sourceFiles.map(f => escapeHTML(f)).join(', ')}</td>`;
+                    html += `</tr>`;
+                }
+            }
+
+            html += '</tbody></table>';
+            html += '</div>';
+            html += '</div>';
+        }
 
         // Display conflicts section if any (hidden by default)
         if (directConflicts.size > 0) {
@@ -492,6 +731,7 @@ document.addEventListener('DOMContentLoaded', () => {
             conflictingPrefixes.add(conflict.shorter);
             conflictingPrefixes.add(conflict.longer);
         }
+        const inconsistentPrefixes = new Set(inconsistencies.keys());
 
         // Results table
         html += '<div class="table-container">';
@@ -503,6 +743,7 @@ document.addEventListener('DOMContentLoaded', () => {
         html += '<th class="sortable" data-sort="nodeType">Node Type <span class="sort-icon"></span></th>';
         html += '<th class="sortable" data-sort="nodeId">Node ID <span class="sort-icon"></span></th>';
         html += '<th class="sortable" data-sort="vendor">Vendor <span class="sort-icon"></span></th>';
+        html += '<th class="sortable" data-sort="sourceFile">Source <span class="sort-icon"></span></th>';
         html += '<th class="sortable" data-sort="status">Status <span class="sort-icon"></span></th>';
         html += '</tr></thead>';
         html += '<tbody>';
@@ -511,9 +752,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         for (const item of summarizedData) {
             for (const prefixItem of item.prefixItems) {
+                const isInconsistent = inconsistentPrefixes.has(prefixItem.prefix);
                 const isDirectConflict = directConflicts.has(prefixItem.prefix);
                 const isOverlapConflict = !isDirectConflict && conflictingPrefixes.has(prefixItem.prefix);
-                const status = isDirectConflict ? 'DUPLICATE' : (isOverlapConflict ? 'OVERLAP' : 'OK');
+
+                let status = 'OK';
+                if (isInconsistent) status = 'INCONSISTENT';
+                else if (isDirectConflict) status = 'DUPLICATE';
+                else if (isOverlapConflict) status = 'OVERLAP';
 
                 outputData.push({
                     country: item.country,
@@ -522,6 +768,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     nodeType: prefixItem.nodeType || '',
                     nodeId: prefixItem.nodeId || '',
                     vendor: prefixItem.vendor || '',
+                    sourceFile: prefixItem.sourceFile || '',
                     status: status
                 });
             }
@@ -532,20 +779,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Render initial table rows
         for (const row of outputData) {
-            const isDirectConflict = directConflicts.has(row.prefix);
-            const isOverlapConflict = !isDirectConflict && conflictingPrefixes.has(row.prefix);
-            const rowClass = isDirectConflict ? 'conflict-row-direct' : (isOverlapConflict ? 'conflict-row-overlap' : '');
-            const statusClass = row.status === 'OK' ? 'status-ok' : (row.status === 'DUPLICATE' ? 'status-duplicate' : 'status-overlap');
-
-            html += `<tr class="${rowClass}">
-                <td>${escapeHTML(row.country)}</td>
-                <td>${escapeHTML(row.operator)}</td>
-                <td><code>${escapeHTML(row.prefix)}</code></td>
-                <td>${escapeHTML(row.nodeType)}</td>
-                <td>${escapeHTML(row.nodeId)}</td>
-                <td>${escapeHTML(row.vendor)}</td>
-                <td><span class="${statusClass}">${row.status}</span></td>
-            </tr>`;
+            html += renderTableRow(row, directConflicts, conflictingPrefixes, inconsistentPrefixes);
         }
 
         html += '</tbody></table>';
@@ -557,6 +791,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.allOutputData = outputData;
         window.directConflicts = directConflicts;
         window.conflictingPrefixes = conflictingPrefixes;
+        window.inconsistentPrefixes = inconsistentPrefixes;
         window.currentSort = { field: 'prefix', direction: 'asc' };
 
         // Add event listeners for download buttons
@@ -567,19 +802,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const filterCountry = document.getElementById('filterCountry');
         const filterOperator = document.getElementById('filterOperator');
         const filterPrefix = document.getElementById('filterPrefix');
+        const filterSource = document.getElementById('filterSource');
         const clearFilters = document.getElementById('clearFilters');
 
         const applyFilters = () => {
             const countryFilter = filterCountry.value.toLowerCase();
             const operatorFilter = filterOperator.value.toLowerCase();
             const prefixFilter = filterPrefix.value;
+            const sourceFilter = filterSource.value.toLowerCase();
 
             let filtered = window.allOutputData.filter(row => {
                 const matchCountry = !countryFilter || row.country.toLowerCase().includes(countryFilter);
                 const matchOperator = !operatorFilter || row.operator.toLowerCase().includes(operatorFilter);
                 // Prefix filter: show rows where either the filter starts with the prefix OR the prefix starts with the filter
                 const matchPrefix = !prefixFilter || row.prefix.startsWith(prefixFilter) || prefixFilter.startsWith(row.prefix);
-                return matchCountry && matchOperator && matchPrefix;
+                const matchSource = !sourceFilter || row.sourceFile.toLowerCase().includes(sourceFilter);
+                return matchCountry && matchOperator && matchPrefix && matchSource;
             });
 
             // Apply current sort
@@ -590,9 +828,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 let aVal = a[field];
                 let bVal = b[field];
 
-                // Custom sort order for status: DUPLICATE, OVERLAP, OK
+                // Custom sort order for status
                 if (field === 'status') {
-                    const statusOrder = { 'DUPLICATE': 0, 'OVERLAP': 1, 'OK': 2 };
+                    const statusOrder = { 'INCONSISTENT': 0, 'DUPLICATE': 1, 'OVERLAP': 2, 'OK': 3 };
                     return (statusOrder[aVal] - statusOrder[bVal]) * multiplier;
                 }
 
@@ -605,17 +843,26 @@ document.addEventListener('DOMContentLoaded', () => {
         filterCountry.addEventListener('input', applyFilters);
         filterOperator.addEventListener('input', applyFilters);
         filterPrefix.addEventListener('input', applyFilters);
+        filterSource.addEventListener('input', applyFilters);
 
         clearFilters.addEventListener('click', () => {
             filterCountry.value = '';
             filterOperator.value = '';
             filterPrefix.value = '';
+            filterSource.value = '';
             applyFilters();
         });
 
         // Add toggle functionality for collapsible sections
+        const toggleInconsistencies = document.getElementById('toggleInconsistencies');
         const toggleDirectConflicts = document.getElementById('toggleDirectConflicts');
         const toggleOverlapConflicts = document.getElementById('toggleOverlapConflicts');
+
+        if (toggleInconsistencies) {
+            toggleInconsistencies.addEventListener('click', () => {
+                toggleSection('inconsistenciesContent', toggleInconsistencies);
+            });
+        }
 
         if (toggleDirectConflicts) {
             toggleDirectConflicts.addEventListener('click', () => {
@@ -630,8 +877,19 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         // Add click handlers for conflict badges to scroll to and expand sections
+        const scrollToInconsistencies = document.getElementById('scrollToInconsistencies');
         const scrollToDirectConflicts = document.getElementById('scrollToDirectConflicts');
         const scrollToOverlapConflicts = document.getElementById('scrollToOverlapConflicts');
+
+        if (scrollToInconsistencies && toggleInconsistencies) {
+            scrollToInconsistencies.addEventListener('click', () => {
+                const content = document.getElementById('inconsistenciesContent');
+                if (content.style.display === 'none') {
+                    toggleSection('inconsistenciesContent', toggleInconsistencies);
+                }
+                toggleInconsistencies.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+        }
 
         if (scrollToDirectConflicts && toggleDirectConflicts) {
             scrollToDirectConflicts.addEventListener('click', () => {
@@ -677,6 +935,33 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function renderTableRow(row, directConflicts, conflictingPrefixes, inconsistentPrefixes) {
+        const isInconsistent = inconsistentPrefixes.has(row.prefix);
+        const isDirectConflict = directConflicts.has(row.prefix);
+        const isOverlapConflict = !isDirectConflict && conflictingPrefixes.has(row.prefix);
+
+        let rowClass = '';
+        if (isInconsistent) rowClass = 'conflict-row-inconsistent';
+        else if (isDirectConflict) rowClass = 'conflict-row-direct';
+        else if (isOverlapConflict) rowClass = 'conflict-row-overlap';
+
+        let statusClass = 'status-ok';
+        if (row.status === 'INCONSISTENT') statusClass = 'status-inconsistent';
+        else if (row.status === 'DUPLICATE') statusClass = 'status-duplicate';
+        else if (row.status === 'OVERLAP') statusClass = 'status-overlap';
+
+        return `<tr class="${rowClass}">
+            <td>${escapeHTML(row.country)}</td>
+            <td>${escapeHTML(row.operator)}</td>
+            <td><code>${escapeHTML(row.prefix)}</code></td>
+            <td>${escapeHTML(row.nodeType)}</td>
+            <td>${escapeHTML(row.nodeId)}</td>
+            <td>${escapeHTML(row.vendor)}</td>
+            <td>${escapeHTML(row.sourceFile)}</td>
+            <td><span class="${statusClass}">${row.status}</span></td>
+        </tr>`;
+    }
+
     function toggleSection(contentId, headerElement) {
         const content = document.getElementById(contentId);
         const icon = headerElement.querySelector('.toggle-icon');
@@ -694,17 +979,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const filterCountry = document.getElementById('filterCountry')?.value.toLowerCase() || '';
         const filterOperator = document.getElementById('filterOperator')?.value.toLowerCase() || '';
         const filterPrefix = document.getElementById('filterPrefix')?.value || '';
+        const filterSource = document.getElementById('filterSource')?.value.toLowerCase() || '';
 
         let data = window.allOutputData;
 
         // Apply filters
-        if (filterCountry || filterOperator || filterPrefix) {
+        if (filterCountry || filterOperator || filterPrefix || filterSource) {
             data = data.filter(row => {
                 const matchCountry = !filterCountry || row.country.toLowerCase().includes(filterCountry);
                 const matchOperator = !filterOperator || row.operator.toLowerCase().includes(filterOperator);
                 // Prefix filter: show rows where either the filter starts with the prefix OR the prefix starts with the filter
                 const matchPrefix = !filterPrefix || row.prefix.startsWith(filterPrefix) || filterPrefix.startsWith(row.prefix);
-                return matchCountry && matchOperator && matchPrefix;
+                const matchSource = !filterSource || row.sourceFile.toLowerCase().includes(filterSource);
+                return matchCountry && matchOperator && matchPrefix && matchSource;
             });
         }
 
@@ -716,9 +1003,9 @@ document.addEventListener('DOMContentLoaded', () => {
             let aVal = a[field];
             let bVal = b[field];
 
-            // Custom sort order for status: DUPLICATE, OVERLAP, OK
+            // Custom sort order for status
             if (field === 'status') {
-                const statusOrder = { 'DUPLICATE': 0, 'OVERLAP': 1, 'OK': 2 };
+                const statusOrder = { 'INCONSISTENT': 0, 'DUPLICATE': 1, 'OVERLAP': 2, 'OK': 3 };
                 return (statusOrder[aVal] - statusOrder[bVal]) * multiplier;
             }
 
@@ -734,20 +1021,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let html = '';
         for (const row of data) {
-            const isDirectConflict = window.directConflicts.has(row.prefix);
-            const isOverlapConflict = !isDirectConflict && window.conflictingPrefixes.has(row.prefix);
-            const rowClass = isDirectConflict ? 'conflict-row-direct' : (isOverlapConflict ? 'conflict-row-overlap' : '');
-            const statusClass = row.status === 'OK' ? 'status-ok' : (row.status === 'DUPLICATE' ? 'status-duplicate' : 'status-overlap');
-
-            html += `<tr class="${rowClass}">
-                <td>${escapeHTML(row.country)}</td>
-                <td>${escapeHTML(row.operator)}</td>
-                <td><code>${escapeHTML(row.prefix)}</code></td>
-                <td>${escapeHTML(row.nodeType)}</td>
-                <td>${escapeHTML(row.nodeId)}</td>
-                <td>${escapeHTML(row.vendor)}</td>
-                <td><span class="${statusClass}">${row.status}</span></td>
-            </tr>`;
+            html += renderTableRow(row, window.directConflicts, window.conflictingPrefixes, window.inconsistentPrefixes);
         }
 
         tbody.innerHTML = html;
@@ -776,14 +1050,15 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        let csv = 'Country,Operator,Prefix,Node Type,Node ID,Vendor,Status\n';
+        let csv = 'Country,Operator,Prefix,Node Type,Node ID,Vendor,Source File,Status\n';
         for (const row of data) {
             const country = row.country.replace(/"/g, '""');
             const operator = row.operator.replace(/"/g, '""');
             const nodeType = (row.nodeType || '').replace(/"/g, '""');
             const nodeId = (row.nodeId || '').replace(/"/g, '""');
             const vendor = (row.vendor || '').replace(/"/g, '""');
-            csv += `"${country}","${operator}","${row.prefix}","${nodeType}","${nodeId}","${vendor}","${row.status}"\n`;
+            const sourceFile = (row.sourceFile || '').replace(/"/g, '""');
+            csv += `"${country}","${operator}","${row.prefix}","${nodeType}","${nodeId}","${vendor}","${sourceFile}","${row.status}"\n`;
         }
 
         downloadFile(csv, 'prefix_allocations.csv', 'text/csv');
