@@ -1,12 +1,33 @@
 document.addEventListener('DOMContentLoaded', () => {
-    const fileInput = document.getElementById('fileInput');
     const fileListDiv = document.getElementById('fileList');
     const output = document.getElementById('output');
 
     // Store loaded files
     const loadedFiles = new Map(); // filename -> { records, content }
 
-    fileInput.addEventListener('change', handleFileSelect);
+    // Initial file input listener
+    document.getElementById('fileInput').addEventListener('change', handleFileSelect);
+
+    function showProgress(message, percent = null, status = '') {
+        let progressBarClass = 'progress-bar';
+        let progressStyle = '';
+
+        if (percent === null) {
+            progressBarClass += ' indeterminate';
+        } else {
+            progressStyle = `width: ${percent}%`;
+        }
+
+        output.innerHTML = `
+            <div class="progress-container">
+                <p>${message}</p>
+                <div class="progress-bar-wrapper">
+                    <div class="${progressBarClass}" style="${progressStyle}"></div>
+                </div>
+                ${status ? `<span class="progress-status">${status}</span>` : ''}
+            </div>
+        `;
+    }
 
     function handleFileSelect(event) {
         const files = Array.from(event.target.files);
@@ -15,7 +36,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        output.innerHTML = `<p>Loading ${files.length} file(s)...</p>`;
+        showProgress(`Loading ${files.length} file(s)...`, 0, 'Starting...');
 
         let loadedCount = 0;
         const errors = [];
@@ -29,6 +50,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     const records = parseCSV(content);
                     loadedFiles.set(file.name, { records, file });
                     loadedCount++;
+
+                    const percent = Math.round((loadedCount / files.length) * 100);
+                    showProgress(`Loading ${files.length} file(s)...`, percent, `Loaded ${file.name} (${records.length} records)`);
 
                     updateFileList();
 
@@ -57,22 +81,27 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updateFileList() {
+        let html = '<div class="loaded-files">';
+        html += '<input type="file" id="fileInput" accept=".json,.csv,.txt" multiple>';
+        html += '<label for="fileInput">Choose files</label>';
+
         if (loadedFiles.size === 0) {
-            fileListDiv.innerHTML = '';
-            return;
+            html += '<span class="no-files-hint">Select CSV files to import</span>';
+        } else {
+            const fileNames = Array.from(loadedFiles.keys());
+            html += fileNames.map(name => {
+                const recordCount = loadedFiles.get(name).records.length;
+                return `<span class="file-tag">${escapeHTML(name)} (${recordCount} records) <button class="remove-file" data-file="${escapeHTML(name)}">&times;</button></span>`;
+            }).join(' ');
+            html += ' <button id="clearAllFiles" class="clear-all-btn">Clear All</button>';
         }
 
-        let html = '<div class="loaded-files">';
-        html += `<strong>Loaded Files (${loadedFiles.size}):</strong> `;
-        const fileNames = Array.from(loadedFiles.keys());
-        html += fileNames.map(name => {
-            const recordCount = loadedFiles.get(name).records.length;
-            return `<span class="file-tag">${escapeHTML(name)} (${recordCount} records) <button class="remove-file" data-file="${escapeHTML(name)}">&times;</button></span>`;
-        }).join(' ');
-        html += ' <button id="clearAllFiles" class="clear-all-btn">Clear All</button>';
         html += '</div>';
-
         fileListDiv.innerHTML = html;
+
+        // Re-attach file input listener since we replaced the element
+        const newFileInput = document.getElementById('fileInput');
+        newFileInput.addEventListener('change', handleFileSelect);
 
         // Add event listeners for remove buttons
         document.querySelectorAll('.remove-file').forEach(btn => {
@@ -92,7 +121,6 @@ document.addEventListener('DOMContentLoaded', () => {
             loadedFiles.clear();
             updateFileList();
             output.innerHTML = '';
-            fileInput.value = '';
         });
     }
 
@@ -102,29 +130,55 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        try {
-            // Collect all prefix data from all files with source tracking
-            const allPrefixData = [];
-            let totalRecords = 0;
+        // Show indeterminate progress while processing
+        showProgress('Processing data...', null, 'Collecting prefix data...');
 
-            for (const [fileName, { records }] of loadedFiles) {
-                totalRecords += records.length;
-                const prefixData = collectPrefixesByOperator(records, fileName);
+        // Use setTimeout to allow the UI to update before heavy processing
+        setTimeout(() => {
+            try {
+                // Collect all prefix data from all files with source tracking
+                const allPrefixData = [];
+                let totalRecords = 0;
 
-                for (const [key, ranges] of prefixData) {
-                    allPrefixData.push({ key, ranges, sourceFile: fileName });
+                for (const [fileName, { records }] of loadedFiles) {
+                    totalRecords += records.length;
+                    const prefixData = collectPrefixesByOperator(records, fileName);
+
+                    for (const [key, ranges] of prefixData) {
+                        allPrefixData.push({ key, ranges, sourceFile: fileName });
+                    }
                 }
+
+                showProgress('Processing data...', null, `Analyzing ${totalRecords.toLocaleString()} records...`);
+
+                // Use another setTimeout to update UI before merge
+                setTimeout(() => {
+                    try {
+                        // Merge and analyze data
+                        const { mergedData, inconsistencies, directConflicts, overlapConflicts } = mergeAndAnalyze(allPrefixData);
+
+                        showProgress('Processing data...', null, 'Rendering results...');
+
+                        // Final setTimeout to render
+                        setTimeout(() => {
+                            try {
+                                // Display results
+                                displayResults(totalRecords, mergedData, inconsistencies, directConflicts, overlapConflicts);
+                            } catch (error) {
+                                output.innerHTML = `<p style="color: red;">Error displaying results: ${error.message}</p>`;
+                                console.error(error);
+                            }
+                        }, 10);
+                    } catch (error) {
+                        output.innerHTML = `<p style="color: red;">Error analyzing data: ${error.message}</p>`;
+                        console.error(error);
+                    }
+                }, 10);
+            } catch (error) {
+                output.innerHTML = `<p style="color: red;">Error processing files: ${error.message}</p>`;
+                console.error(error);
             }
-
-            // Merge and analyze data
-            const { mergedData, inconsistencies, directConflicts, overlapConflicts } = mergeAndAnalyze(allPrefixData);
-
-            // Display results
-            displayResults(totalRecords, mergedData, inconsistencies, directConflicts, overlapConflicts);
-        } catch (error) {
-            output.innerHTML = `<p style="color: red;">Error processing files: ${error.message}</p>`;
-            console.error(error);
-        }
+        }, 10);
     }
 
     function parseCSV(content) {

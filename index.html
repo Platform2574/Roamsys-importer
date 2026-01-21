@@ -15,11 +15,13 @@
         <main>
             <section class="import-section">
                 <h2>Import Data</h2>
-                <div class="upload-area">
-                    <input type="file" id="fileInput" accept=".json,.csv,.txt" multiple>
-                    <label for="fileInput">Choose files to import (select multiple)</label>
+                <div id="fileList" class="file-list">
+                    <div class="loaded-files">
+                        <input type="file" id="fileInput" accept=".json,.csv,.txt" multiple>
+                        <label for="fileInput">Choose files</label>
+                        <span class="no-files-hint">Select CSV files to import</span>
+                    </div>
                 </div>
-                <div id="fileList" class="file-list"></div>
                 <div id="output" class="output"></div>
             </section>
         </main>

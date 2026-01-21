@@ -53,25 +53,6 @@ main {
     display: none;
 }
 
-.upload-area {
-    background: white;
-    border: 2px dashed #d1d5db;
-    border-radius: 12px;
-    padding: 20px 32px;
-    text-align: center;
-    transition: all 0.2s ease;
-    margin-bottom: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-}
-
-.upload-area:hover {
-    border-color: #e60000;
-    background: #fff5f5;
-}
-
 #fileInput {
     display: none;
 }
@@ -79,21 +60,27 @@ main {
 label[for="fileInput"] {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 24px;
+    gap: 6px;
+    padding: 6px 14px;
     background: linear-gradient(135deg, #e60000 0%, #990000 100%);
     color: white;
-    border-radius: 8px;
+    border-radius: 6px;
     cursor: pointer;
     font-weight: 500;
-    font-size: 0.9rem;
+    font-size: 0.8rem;
     transition: all 0.2s ease;
     box-shadow: 0 2px 4px rgba(230, 0, 0, 0.3);
+    white-space: nowrap;
 }
 
 label[for="fileInput"]:hover {
     transform: translateY(-1px);
     box-shadow: 0 4px 12px rgba(230, 0, 0, 0.4);
+}
+
+.no-files-hint {
+    color: #9ca3af;
+    font-size: 0.85rem;
 }
 
 .output {
@@ -116,6 +103,57 @@ label[for="fileInput"]:hover {
     content: "Import CSV files to view prefix allocations";
     color: #9ca3af;
     font-size: 0.95rem;
+}
+
+/* Progress bar */
+.progress-container {
+    padding: 40px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+}
+
+.progress-container p {
+    color: #374151;
+    font-size: 0.95rem;
+    margin: 0;
+}
+
+.progress-bar-wrapper {
+    width: 100%;
+    max-width: 400px;
+    height: 8px;
+    background: #e5e7eb;
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.progress-bar {
+    height: 100%;
+    background: linear-gradient(135deg, #e60000 0%, #990000 100%);
+    border-radius: 4px;
+    transition: width 0.3s ease;
+}
+
+.progress-bar.indeterminate {
+    width: 30% !important;
+    animation: indeterminate 1.5s infinite ease-in-out;
+}
+
+@keyframes indeterminate {
+    0% {
+        transform: translateX(-100%);
+    }
+    100% {
+        transform: translateX(400%);
+    }
+}
+
+.progress-status {
+    font-size: 0.8rem;
+    color: #6b7280;
 }
 
 /* File list */
